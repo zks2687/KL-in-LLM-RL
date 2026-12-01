@@ -104,10 +104,17 @@ class PolicyLossConfig(BaseConfig):
     ppo_kl_coef: float = 0.1
     prl_eta: float = 0.0
     prl_kl_estimator: str = "reverse_k1"
+    prl_reference_regularizer: str = "original"
+    prl_reference_epsilon: float = 0.2
     prl_k3_future_baseline: bool = False
     prl_length_normalize: bool = False
     prl_clip_low: float = float("inf")
     prl_clip_high: float = float("inf")
+    # Split-local old-policy FRPO. Values are interpolated from the root prm block.
+    frpo_local_placement: str = "advantage"
+    frpo_eta: float = 0.0
+    frpo_reference_regularizer: str = "original"
+    frpo_reference_epsilon: float = 0.0
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
 

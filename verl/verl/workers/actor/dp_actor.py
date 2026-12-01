@@ -18,6 +18,7 @@ Single Process Actor
 """
 
 import logging
+import math
 import os
 
 import torch
@@ -528,7 +529,7 @@ class DataParallelPPOActor(BasePPOActor):
         ]
         if self.use_prefix_grouper and "prompts" in data.batch.keys():
             select_keys.append("prompts")
-        if self.config.use_kl_loss:
+        if self.config.use_kl_loss or self.config.policy_loss.get("frpo_local_placement", "advantage") == "loss":
             select_keys.append("ref_log_prob")
         # Include pre-computed IS weights if present in batch
         # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
@@ -644,6 +645,28 @@ class DataParallelPPOActor(BasePPOActor):
                         micro_batch_metrics.update(rollout_corr_metrics)
 
                     policy_loss = pg_loss
+                    frpo = self.config.policy_loss
+                    if frpo.get("frpo_local_placement", "advantage") == "loss":
+                        from verl.trainer.ppo.frpo_local import effective_epsilon, local_kl_loss_matrix
+                        if self.config.use_kl_loss or loss_mode != "vanilla":
+                            raise ValueError("Split-local FRPO cannot double-add a native KL loss")
+                        eta = float(frpo.frpo_eta)
+                        if not math.isfinite(eta) or eta <= 0:
+                            raise ValueError("Split-local FRPO requires a positive eta")
+                        local_mat = local_kl_loss_matrix(
+                            log_prob, model_inputs["old_log_probs"], model_inputs["ref_log_prob"],
+                            response_mask, effective_epsilon(
+                                frpo.frpo_reference_regularizer, frpo.frpo_reference_epsilon),
+                        )
+                        local_kl = agg_loss(
+                            loss_mat=local_mat, loss_mask=response_mask, loss_agg_mode=loss_agg_mode,
+                            **self.config.global_batch_info,
+                        )
+                        policy_loss = policy_loss + local_kl / eta
+                        metrics["actor/kl_loss"] += local_kl.detach().item() * loss_scale_factor
+                        micro_batch_metrics["actor/kl_coef"] = 1.0 / eta
+                        micro_batch_metrics["actor/frpo_local_loss"] = local_kl.detach().item() / eta
+                        micro_batch_metrics["actor/frpo_local_is_kl"] = local_kl.detach().item()
                     if calculate_entropy and entropy is not None:
                         entropy_agg = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
                         micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()

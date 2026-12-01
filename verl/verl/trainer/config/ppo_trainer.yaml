@@ -109,8 +109,16 @@ algorithm:
     # Power used for weight scaling in "pow" method
     weight_pow: 2.0
 
+# Optional hybrid KL-to-Go. Ordinary GRPO and differentiable local KL stay unchanged.
+ktg:
+  enabled: false
+  beta: 4.5
+
 # config for process reward modeling
 prm:
+
+  # Historical FRPO keeps the current-token boundary in its advantage.
+  local_placement: advantage
 
   # Inverse coefficient for the log-prob difference shaping term.
   # Set to 0.0 to disable PRM reward shaping.
@@ -119,6 +127,12 @@ prm:
   # KL estimator for the future-KL term: reverse_k1, reverse_k3, reverse_k3+,
   # forward_k1, forward_k3, or forward_k3+.
   kl_estimator: reverse_k1
+
+  # original preserves existing FRPO; tolerance uses a ratio dead zone.
+  reference_regularizer: original
+
+  # Probability-ratio tolerance, not PPO clipping epsilon.
+  reference_epsilon: 0.2
 
   # When using a k3 PRM estimator, subtract masked_mean(k3_token) * num_future_tokens from the future tail.
   k3_future_baseline: false
@@ -142,6 +156,23 @@ prm:
 
 # config for the trainer
 trainer:
+
+  # Optional infrastructure-only pre-save hook. No learning behavior changes.
+  checkpoint_pre_save_command: null
+
+  # Optional wall time for training, checked at safe step boundaries.
+  max_training_seconds: 0
+
+  # Empirical validation plateau rule, disabled for original launch behavior.
+  early_stopping:
+    enabled: false
+    track_best: false
+    save_best_actor: true
+    metric: val-aux/math500/reward/mean@4
+    min_steps: 100
+    patience: 4
+    min_delta: 0.01
+    min_validations: 6
 
   # Whether to balance batch sizes across distributed workers
   balance_batch: True

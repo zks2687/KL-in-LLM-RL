@@ -264,7 +264,9 @@ class FileLogger:
             os.makedirs(directory, exist_ok=True)
             self.filepath = os.path.join(directory, f"{self.experiment_name}.jsonl")
         print(f"Creating file logger at {os.path.abspath(self.filepath)}")
-        self.fp = open(self.filepath, "wb", buffering=0)
+        # A checkpoint continuation explicitly opts in to preserving prior steps.
+        mode = "ab" if os.getenv("VERL_FILE_LOGGER_APPEND", "0") == "1" else "wb"
+        self.fp = open(self.filepath, mode, buffering=0)
 
     def log(self, data, step):
         data = {"step": step, "data": data}

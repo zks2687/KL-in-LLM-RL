@@ -78,12 +78,23 @@ policy_loss:
   # PRL current-policy future-KL settings. These are only used when loss_mode=prl_current_kl.
   prl_eta: 0.0
   prl_kl_estimator: reverse_k1
+
+  # original preserves existing FRPO; tolerance uses its own cost/boundary pair.
+  prl_reference_regularizer: original
+
+  # Probability-ratio tolerance, not PPO clipping epsilon.
+  prl_reference_epsilon: 0.2
   # When using a k3 PRL estimator, subtract masked_mean(k3_token) * num_future_tokens from the future tail.
   prl_k3_future_baseline: false
   # Divide future-KL by the number of valid response tokens from the current token to the end.
   prl_length_normalize: false
   prl_clip_low: inf
   prl_clip_high: inf
+  # Single source of truth: root prm config, resolved before actor dispatch.
+  frpo_local_placement: ${oc.select:prm.local_placement,advantage}
+  frpo_eta: ${oc.select:prm.eta,0.0}
+  frpo_reference_regularizer: ${oc.select:prm.reference_regularizer,original}
+  frpo_reference_epsilon: ${oc.select:prm.reference_epsilon,0.0}
 
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0

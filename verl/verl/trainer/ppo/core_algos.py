@@ -20,6 +20,7 @@ implement PPO-like algorithms.
 
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
+import math
 from collections import defaultdict
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -1451,7 +1452,7 @@ def compute_policy_loss_prl_current_kl(
     prl_kl_estimator = config.policy_loss.get("prl_kl_estimator", "reverse_k1")
     prl_k3_future_baseline = bool(config.policy_loss.get("prl_k3_future_baseline", False))
     prl_length_normalize = bool(config.policy_loss.get("prl_length_normalize", False))
-    future_kl = compute_prl_future_kl(
+    future_kl = compute_reference_future_cost(
         logprob=log_prob,
         ref_logprob=ref_log_prob,
         kl_estimator=prl_kl_estimator,
@@ -1459,6 +1460,8 @@ def compute_policy_loss_prl_current_kl(
         response_mask=response_mask,
         use_k3_future_baseline=prl_k3_future_baseline,
         length_normalize=prl_length_normalize,
+        reference_regularizer=config.policy_loss.get("prl_reference_regularizer", "original"),
+        reference_epsilon=float(config.policy_loss.get("prl_reference_epsilon", 0.2)),
     )
     prl_correction = future_kl / eta
     prl_correction_clipped = torch.clamp(prl_correction, min=-prl_clip_low, max=prl_clip_high)
@@ -2457,6 +2460,77 @@ def _compute_prl_current_token_boundary(
         return torch.clamp(1.0 - u, min=-10, max=10).contiguous()
 
     raise NotImplementedError(f"Unsupported PRL KL estimator: {kl_estimator}")
+
+
+@torch.no_grad()
+def compute_tolerance_future_cost(
+    logprob: torch.Tensor,
+    ref_logprob: torch.Tensor,
+    response_mask: torch.Tensor | None = None,
+    epsilon: float = 0.2,
+    length_normalize: bool = False,
+) -> torch.Tensor:
+    """Return d_t + sum_{j>t}(d_j + exp(-d_j) - 1), with a ratio dead zone.
+
+    d = log(pi_policy/pi_ref) minus its projection onto log([1-eps, 1+eps]).
+    This is a detached advantage coefficient, NOT an extra differentiable loss.
+    At epsilon=0 this is the unclipped reverse-k3 cost/boundary pair, not k1.
+    """
+    epsilon = float(epsilon)
+    if not math.isfinite(epsilon) or not 0 <= epsilon < 1:
+        raise ValueError(f"reference_epsilon must satisfy 0 <= epsilon < 1, got {epsilon}")
+    if logprob.shape != ref_logprob.shape or logprob.ndim != 2:
+        raise ValueError("Expected matching [batch, response_length] policy/ref logprobs")
+    if response_mask is not None and response_mask.shape != logprob.shape:
+        raise ValueError("response_mask shape must match logprob")
+    mask = torch.ones_like(logprob, dtype=torch.bool) if response_mask is None else response_mask.bool()
+    log_ratio = logprob.float() - ref_logprob.float()
+    log_ratio = torch.where(mask, log_ratio, torch.zeros_like(log_ratio))
+    if not torch.isfinite(log_ratio).all():
+        raise FloatingPointError("Non-finite valid policy/ref log-ratio")
+    excess = log_ratio - log_ratio.clamp(math.log1p(-epsilon), math.log1p(epsilon))
+    cost = (torch.expm1(-excess) + excess).clamp_min(0.0)
+    cost = torch.where(mask, cost, torch.zeros_like(cost))
+    if not torch.isfinite(cost).all():
+        raise FloatingPointError("Tolerance cost overflow; inspect policy/ref log-ratios")
+    suffix = cost.flip(-1).cumsum(-1).flip(-1)
+    tail = torch.cat([suffix[:, 1:], torch.zeros_like(suffix[:, :1])], dim=-1)
+    future_cost = excess + tail
+    if length_normalize:
+        lengths = mask.float().flip(-1).cumsum(-1).flip(-1)
+        future_cost = future_cost / lengths.clamp_min(1.0)
+    return torch.where(mask, future_cost, torch.zeros_like(future_cost))
+
+
+def compute_reference_future_cost(
+    logprob: torch.Tensor,
+    ref_logprob: torch.Tensor,
+    kl_estimator: str = "reverse_k1",
+    sample_logprob: torch.Tensor | None = None,
+    response_mask: torch.Tensor | None = None,
+    use_k3_future_baseline: bool = False,
+    length_normalize: bool = False,
+    reference_regularizer: str = "original",
+    reference_epsilon: float = 0.2,
+) -> torch.Tensor:
+    """Select original FRPO unchanged, or the independent tolerance regularizer.
+
+    kl_estimator/sample_logprob select behavior only in original mode. Tolerance
+    uses its own fixed reverse cost/boundary pair; no extra IS correction is added.
+    """
+    if reference_regularizer == "original":
+        return compute_prl_future_kl(
+            logprob=logprob, ref_logprob=ref_logprob, kl_estimator=kl_estimator,
+            sample_logprob=sample_logprob, response_mask=response_mask,
+            use_k3_future_baseline=use_k3_future_baseline, length_normalize=length_normalize,
+        )
+    if reference_regularizer == "tolerance":
+        if use_k3_future_baseline:
+            raise ValueError("Disable k3_future_baseline for tolerance experiments")
+        return compute_tolerance_future_cost(
+            logprob, ref_logprob, response_mask, reference_epsilon, length_normalize
+        )
+    raise ValueError(f"Unknown reference_regularizer: {reference_regularizer!r}")
 
 
 def compute_prl_future_kl(

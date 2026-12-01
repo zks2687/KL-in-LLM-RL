@@ -1,0 +1,2 @@
+- name: full_context_probe
+  _target_: qwen3_4b_stress_agent.FullContextProbe

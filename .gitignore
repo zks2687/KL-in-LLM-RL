@@ -142,3 +142,14 @@ logs
 log
 outputs
 .history
+
+# Generated experiment deployment copies and private runtime files
+/.frpo-local-update/
+/.ktg-update/
+/.ktg-four-gpu-source.zip
+/experiment_sources/
+/runtime-memory-fix/engine_workers_before.py
+/runtime-memory-fix/engine_workers_memory_fix.py
+/runtime-memory-fix/deploy_rollout_memory_fix.py
+*.safetensors
+*.env

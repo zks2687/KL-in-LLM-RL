@@ -682,6 +682,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 1. resume rollout memory (weights were released during sleep)
         if self.config.rollout.free_cache_engine:
+            # The colocated vLLM allocator cannot reclaim PyTorch's inactive
+            # training blocks. Release them before mapping rollout weights,
+            # rather than only after the weight transfer has already finished.
+            trace_memory = os.getenv("VERL_ROLLOUT_MEMORY_TRACE", "0") == "1"
+            if trace_memory:
+                print({"rollout_weight_memory": "before_trim", "step": global_steps,
+                       "allocated": torch.cuda.memory_allocated(), "reserved": torch.cuda.memory_reserved()}, flush=True)
+            aggressive_empty_cache(force_sync=True)
+            if trace_memory:
+                print({"rollout_weight_memory": "after_trim", "step": global_steps,
+                       "allocated": torch.cuda.memory_allocated(), "reserved": torch.cuda.memory_reserved()}, flush=True)
             await self.rollout.resume(tags=["weights"])
         log_gpu_memory_usage("After resume weights", logger=logger)
 

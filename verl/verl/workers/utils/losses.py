@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import math
 import torch
 from tensordict import TensorDict
 
@@ -128,6 +129,29 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics.update(pg_metrics)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     policy_loss = pg_loss
+
+    # The new engine is the active backend for these FRPO experiments.
+    frpo = config.policy_loss
+    if frpo.get("frpo_local_placement", "advantage") == "loss":
+        from verl.trainer.ppo.frpo_local import effective_epsilon, local_kl_loss_matrix
+        if config.use_kl_loss or loss_mode != "vanilla":
+            raise ValueError("Split-local FRPO cannot double-add native KL-loss")
+        eta = float(frpo.frpo_eta)
+        if not math.isfinite(eta) or eta <= 0:
+            raise ValueError("Split-local FRPO requires positive finite eta")
+        local_matrix = local_kl_loss_matrix(
+            log_prob, old_log_prob, data["ref_log_prob"], response_mask,
+            effective_epsilon(frpo.frpo_reference_regularizer, frpo.frpo_reference_epsilon),
+        )
+        local_kl = agg_loss(
+            loss_mat=local_matrix, loss_mask=response_mask, loss_agg_mode=loss_agg_mode,
+            **config.global_batch_info,
+        )
+        policy_loss = policy_loss + local_kl / eta
+        metrics["kl_loss"] = Metric(value=local_kl, aggregation=metric_aggregation)
+        metrics["kl_coef"] = 1.0 / eta
+        metrics["frpo_local_loss"] = Metric(value=local_kl / eta, aggregation=metric_aggregation)
+        metrics["frpo_local_is_kl"] = Metric(value=local_kl, aggregation=metric_aggregation)
 
     # add entropy loss
     if entropy is not None:

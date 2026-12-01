@@ -244,6 +244,7 @@ def apply_prm_reward_adjustment(
     algorithm_config: AlgoConfig,
     prm_config,
     rollout_n: int,
+    metrics: dict | None = None,
 ) -> torch.Tensor:
     eta = float(prm_config.get("eta", 0.0))
     if eta <= 0:
@@ -255,6 +256,13 @@ def apply_prm_reward_adjustment(
 
     response_mask = batch.batch["response_mask"]
     prm_adv_mode = prm_config.get("adv", "orm")
+    if metrics is not None:
+        # Keep the actual verifier score before dense FRPO advantage shaping.
+        # Legacy critic/score later sums the shaped tensor and is not accuracy.
+        with torch.no_grad():
+            raw_scores = reward_tensor.sum(dim=-1).float()
+            metrics["reward/verifier_accuracy"] = raw_scores.mean().item()
+            metrics["reward/verifier_nonzero_fraction"] = (raw_scores > 0).float().mean().item()
 
     if rollout_n > 1 and prm_adv_mode == "orm":
         reward_tensor = _normalize_prm_outcome_scores(
@@ -270,18 +278,50 @@ def apply_prm_reward_adjustment(
     kl_estimator = prm_config.get("kl_estimator", "reverse_k1")
     k3_future_baseline = bool(prm_config.get("k3_future_baseline", False))
     length_normalize = bool(prm_config.get("length_normalize", False))
-    future_kl = core_algos.compute_prl_future_kl(
-        logprob=batch.batch["old_log_probs"],
-        ref_logprob=batch.batch["ref_log_prob"],
-        kl_estimator=kl_estimator,
-        sample_logprob=batch.batch["old_log_probs"],
-        response_mask=response_mask,
-        use_k3_future_baseline=k3_future_baseline,
-        length_normalize=length_normalize,
-    )
+    reference_regularizer = prm_config.get("reference_regularizer", "original")
+    local_placement = prm_config.get("local_placement", "advantage")
+    if local_placement == "loss" or reference_regularizer == "tolerance_k1":
+        from verl.trainer.ppo.frpo_local import compute_frpo_reference_cost, effective_epsilon
+        future_kl = compute_frpo_reference_cost(
+            batch.batch["old_log_probs"], batch.batch["ref_log_prob"], response_mask,
+            local_placement=local_placement,
+            epsilon=effective_epsilon(reference_regularizer, prm_config.get("reference_epsilon", 0)),
+        )
+    else:
+        future_kl = core_algos.compute_reference_future_cost(
+            logprob=batch.batch["old_log_probs"],
+            ref_logprob=batch.batch["ref_log_prob"],
+            kl_estimator=kl_estimator,
+            sample_logprob=batch.batch["old_log_probs"],
+            response_mask=response_mask,
+            use_k3_future_baseline=k3_future_baseline,
+            length_normalize=length_normalize,
+            reference_regularizer=reference_regularizer,
+            reference_epsilon=float(prm_config.get("reference_epsilon", 0.2)),
+        )
 
     reward_tensor = reward_tensor.sum(dim=-1, keepdim=True) * response_mask
     prl_correction = torch.clamp(future_kl / eta, min=-clip_low, max=clip_high)
+    if metrics is not None:
+        with torch.no_grad():
+            valid = response_mask.bool()
+            count = valid.sum().clamp_min(1)
+            z = torch.where(valid, batch.batch["old_log_probs"].float()
+                            - batch.batch["ref_log_prob"].float(), 0.0)
+            eps = float(prm_config.get("reference_epsilon", 0.2))
+            if not 0 <= eps < 1:
+                raise ValueError("reference_epsilon must satisfy 0 <= epsilon < 1")
+            # original mode also reports band occupancy for comparison only.
+            lower = float(np.log1p(-eps))
+            upper = float(np.log1p(eps))
+            metrics.update({
+                "reference/sampled_log_ratio": (z.sum() / count).item(),
+                "reference/within_band_fraction": (((z >= lower) & (z <= upper) & valid).sum() / count).item(),
+                "reference/above_band_fraction": (((z > upper) & valid).sum() / count).item(),
+                "reference/below_band_fraction": (((z < lower) & valid).sum() / count).item(),
+                "reference/future_cost_mean": (torch.where(valid, future_kl, 0.0).sum() / count).item(),
+                "reference/correction_abs_mean": (torch.where(valid, prl_correction.abs(), 0.0).sum() / count).item(),
+            })
     reward_tensor = reward_tensor - prl_correction
 
     if prm_adv_mode == "orm":
@@ -1060,6 +1100,13 @@ class RayPPOTrainer:
     def _save_checkpoint(self):
         from verl.utils.fs import local_mkdir_safe
 
+        # Infrastructure hook, separate from all learning algorithms. Reserve
+        # disk synchronously before workers create a temporary new checkpoint.
+        pre_save_command = self.config.trainer.get("checkpoint_pre_save_command", None)
+        if pre_save_command:
+            import subprocess
+            subprocess.run(list(pre_save_command), check=True, timeout=120)
+
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(
             self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
@@ -1460,6 +1507,16 @@ class RayPPOTrainer:
         from omegaconf import OmegaConf
 
         from verl.utils.tracking import Tracking
+        from verl.trainer.ppo.budget_stopping import (
+            ValidationPlateau, snapshot_best_actor, restore_best_actor_reference,
+        )
+        import time
+        from pathlib import Path
+
+        from verl.trainer.ppo.ktg import validate_ktg_config
+        validate_ktg_config(self.config)
+        from verl.trainer.ppo.frpo_local import validate_frpo_local_config
+        validate_frpo_local_config(self.config)
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -1473,6 +1530,31 @@ class RayPPOTrainer:
         # load checkpoint and update weights before doing anything
         self._load_checkpoint()
         self.checkpoint_manager.update_weights(self.global_steps)
+        fit_started_at = time.monotonic()
+        train_budget = float(self.config.trainer.get("max_training_seconds", 0) or 0)
+        stopping_config = self.config.trainer.get("early_stopping", {})
+        plateau = None
+        selected_actor = None
+        stop_reason = "max_steps"
+        stop_path = Path(self.config.trainer.default_local_dir) / "training_stop.json"
+        if stopping_config.get("enabled", False) or stopping_config.get("track_best", False):
+            plateau = ValidationPlateau(
+                min_steps=int(stopping_config.get("min_steps", 100)),
+                patience=int(stopping_config.get("patience", 4)),
+                min_delta=float(stopping_config.get("min_delta", 0.01)),
+                min_validations=int(stopping_config.get("min_validations", 6)),
+            )
+            plateau.restore(stop_path, self.global_steps)
+            if plateau.history and plateau.best_step > 0:
+                previous_stop = json.loads(stop_path.read_text())
+                if previous_stop["best_step"] != plateau.best_step:
+                    raise RuntimeError("Resume checkpoint predates the archived best model; review model selection before resuming")
+                selected_actor = previous_stop["selected_actor"]
+                if stopping_config.get("save_best_actor", True):
+                    selected_actor = restore_best_actor_reference(
+                        self.config.trainer.default_local_dir,selected_actor,plateau.best_step)
+                else:
+                    selected_actor = None
 
         current_epoch = self.global_steps // len(self.train_dataloader)
 
@@ -1482,6 +1564,10 @@ class RayPPOTrainer:
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
+            if plateau is not None and not plateau.history:
+                plateau.update(self.global_steps, val_metrics[stopping_config.metric])
+                plateau.save(stop_path, status="running", selected_actor=None,
+                             initial_model=self.config.actor_rollout_ref.model.path)
             logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
                 return
@@ -1536,6 +1622,10 @@ class RayPPOTrainer:
                 )
 
                 is_last_step = self.global_steps >= self.total_training_steps
+                if train_budget and time.monotonic() - fit_started_at >= train_budget - 1.5 * self.max_steps_duration:
+                    is_last_step = True
+                    stop_reason = "training_time_budget"
+                checkpoint_saved_this_step = False
                 with marked_timer("step", timing_raw):
                     # generate a batch
                     with marked_timer("gen", timing_raw, color="red"):
@@ -1677,6 +1767,11 @@ class RayPPOTrainer:
                         # we combine with rule-based rm
                         reward_extra_infos_dict: dict[str, list]
                         prm_config = self.config.get("prm", {})
+                        # Log verifier outcomes before any method changes rewards/advantages.
+                        with torch.no_grad():
+                            raw_scores = reward_tensor.sum(dim=-1).float()
+                            metrics["reward/verifier_accuracy"] = raw_scores.mean().item()
+                            metrics["reward/verifier_nonzero_fraction"] = (raw_scores > 0).float().mean().item()
                         if _is_prm_adv_estimator(self.config.algorithm.adv_estimator):
                             reward_tensor = apply_prm_reward_adjustment(
                                 reward_tensor=reward_tensor,
@@ -1685,6 +1780,7 @@ class RayPPOTrainer:
                                 algorithm_config=self.config.algorithm,
                                 prm_config=prm_config,
                                 rollout_n=self.config.actor_rollout_ref.rollout.n,
+                                metrics=metrics,
                             )
                         batch.batch["token_level_scores"] = reward_tensor
 
@@ -1730,6 +1826,28 @@ class RayPPOTrainer:
                             config=self.config.algorithm,
                         )
 
+                        ktg_config = self.config.get("ktg", {})
+                        if ktg_config.get("enabled", False):
+                            from verl.trainer.ppo.ktg import compute_ktg_advantages
+                            beta = float(ktg_config.get("beta", 4.5))
+                            base_advantages = batch.batch["advantages"]
+                            adjusted, future, costs = compute_ktg_advantages(
+                                base_advantages, batch.batch["old_log_probs"],
+                                batch.batch["ref_log_prob"], batch.batch["response_mask"], beta,
+                            )
+                            mask = batch.batch["response_mask"].bool()
+                            count = mask.sum().clamp_min(1)
+                            base_magnitude = torch.where(mask, base_advantages.abs(), 0).sum()/count
+                            correction = beta*future.sum()/count
+                            batch.batch["advantages"] = adjusted
+                            metrics.update({
+                                "ktg/beta": beta,
+                                "ktg/old_k3_mean": (costs.sum()/count).item(),
+                                "ktg/normalized_future_mean": (future.sum()/count).item(),
+                                "ktg/correction_mean": correction.item(),
+                                "ktg/correction_to_outcome_ratio": (correction/(base_magnitude+1e-8)).item(),
+                            })
+
                     # update critic
                     if self.use_critic:
                         with marked_timer("update_critic", timing_raw, color="pink"):
@@ -1767,6 +1885,7 @@ class RayPPOTrainer:
                                 print("Force saving checkpoint: ESI instance expiration approaching.")
                             with marked_timer("save_checkpoint", timing_raw, color="green"):
                                 self._save_checkpoint()
+                                checkpoint_saved_this_step = True
 
                         # update weights from trainer to rollout
                         with marked_timer("update_weights", timing_raw, color="red"):
@@ -1789,6 +1908,32 @@ class RayPPOTrainer:
                         if is_last_step:
                             last_val_metrics = val_metrics
                     metrics.update(val_metrics)
+
+                    if plateau is not None:
+                        improved, plateau_stop = plateau.update(
+                            self.global_steps, val_metrics[stopping_config.metric]
+                        )
+                        # Tracking the best model must not shorten fixed-step experiments.
+                        plateau_stop = plateau_stop and stopping_config.get("enabled", False)
+                        if improved or plateau_stop:
+                            if not checkpoint_saved_this_step:
+                                self._save_checkpoint()
+                                checkpoint_saved_this_step = True
+                        if improved and stopping_config.get("save_best_actor", True):
+                            selected_actor = snapshot_best_actor(
+                                self.config.trainer.default_local_dir, self.global_steps
+                            )
+                        if plateau_stop:
+                            is_last_step = True
+                            last_val_metrics = val_metrics
+                            stop_reason = "validation_plateau"
+                        metrics.update({"stopping/best_validation": plateau.best,
+                                        "stopping/best_step": plateau.best_step,
+                                        "stopping/no_meaningful_improvement": plateau.bad_count})
+                        plateau.save(stop_path, status="complete" if is_last_step else "running",
+                                     stop_reason=stop_reason if is_last_step else None,
+                                     actual_step=self.global_steps, selected_actor=selected_actor,
+                                     initial_model=self.config.actor_rollout_ref.model.path)
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
